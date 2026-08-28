@@ -1,0 +1,30 @@
+# Visual Studio
+.vs/
+*.suo
+*.user
+*.VC.db
+*.VC.opendb
+
+# Native build outputs
+native/obj/
+native/tests/bin/
+native/tests/obj/
+native-package/
+native-release/
+release/
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.iobj
+*.ipdb
+
+# Local diagnostics and caches
+*.log
+usage-cache*.json
+
+# OS files
+Thumbs.db
+Desktop.ini
