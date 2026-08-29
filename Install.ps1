@@ -11,6 +11,7 @@ $explorerAdvancedPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explore
 $runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $startupFolder = [Environment]::GetFolderPath('Startup')
 $startupShortcutPath = Join-Path $startupFolder 'Codex Usage Taskbar.lnk'
+$scheduledTaskName = 'Codex Usage Taskbar'
 
 if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot 'CodexUsageTaskbar.exe'))) {
     throw 'The native package is missing. Use the packaged output or build the native project first.'
@@ -69,27 +70,66 @@ if ($currentWidgetsValue -ne 0) {
         Write-Warning 'Windows blocked the automatic Widgets toggle. Open Settings > Personalization > Taskbar and turn Widgets off.'
     }
 }
-New-ItemProperty -Path $runPath -Name $appName -Value ('"{0}"' -f $appPath) -PropertyType String -Force | Out-Null
-
-# Some Windows 11 configurations omit newly-created Run values from the shell's
-# startup inventory. Keep the documented Run entry and add the per-user Startup
-# shortcut as a resilient fallback. The app's mutex makes duplicate launches safe.
-$shell = New-Object -ComObject WScript.Shell
+$taskRegistered = $false
 try {
-    $shortcut = $shell.CreateShortcut($startupShortcutPath)
+    $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $taskAction = New-ScheduledTaskAction -Execute $appPath -WorkingDirectory $installRoot
+    $taskTrigger = New-ScheduledTaskTrigger -AtLogOn -User $currentIdentity
+    $taskTrigger.Delay = 'PT15S'
+    $healthTrigger = New-ScheduledTaskTrigger `
+        -Once `
+        -At (Get-Date).AddMinutes(1) `
+        -RepetitionInterval (New-TimeSpan -Minutes 1)
+    $taskSettings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable `
+        -RestartCount 5 `
+        -RestartInterval (New-TimeSpan -Minutes 1) `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -MultipleInstances IgnoreNew
+    $taskPrincipal = New-ScheduledTaskPrincipal `
+        -UserId $currentIdentity `
+        -LogonType Interactive `
+        -RunLevel Limited
+    Register-ScheduledTask `
+        -TaskName $scheduledTaskName `
+        -Action $taskAction `
+        -Trigger @($taskTrigger, $healthTrigger) `
+        -Settings $taskSettings `
+        -Principal $taskPrincipal `
+        -Description 'Show remaining Codex usage in the Windows taskbar after sign-in.' `
+        -Force | Out-Null
+    $taskRegistered = $true
+} catch {
+    Write-Warning "Could not register the resilient sign-in task: $($_.Exception.Message)"
+}
+
+if ($taskRegistered) {
+    # Avoid racing duplicate one-shot launches against the task that Task Scheduler
+    # monitors and restarts. Old installer registrations are removed during upgrade.
+    Remove-ItemProperty -Path $runPath -Name $appName -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $startupShortcutPath -Force -ErrorAction SilentlyContinue
+} else {
+    # Fallback for Windows editions or policies that block per-user scheduled tasks.
+    New-ItemProperty -Path $runPath -Name $appName -Value ('"{0}"' -f $appPath) -PropertyType String -Force | Out-Null
+    $shell = New-Object -ComObject WScript.Shell
     try {
-        $shortcut.TargetPath = $appPath
-        $shortcut.WorkingDirectory = $installRoot
-        $shortcut.Description = 'Show remaining Codex usage in the Windows taskbar'
-        $shortcut.IconLocation = "$appPath,0"
-        $shortcut.Save()
-    } finally {
-        if ($null -ne $shortcut) {
-            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut)
+        $shortcut = $shell.CreateShortcut($startupShortcutPath)
+        try {
+            $shortcut.TargetPath = $appPath
+            $shortcut.WorkingDirectory = $installRoot
+            $shortcut.Description = 'Show remaining Codex usage in the Windows taskbar'
+            $shortcut.IconLocation = "$appPath,0"
+            $shortcut.Save()
+        } finally {
+            if ($null -ne $shortcut) {
+                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut)
+            }
         }
+    } finally {
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
     }
-} finally {
-    [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
 }
 
 if ($widgetsChanged) {
@@ -103,6 +143,10 @@ if ($widgetsChanged) {
     } while ($null -eq $explorerReady -and [DateTime]::UtcNow -lt $deadline)
 }
 
-Start-Process -FilePath $appPath -WindowStyle Hidden
+if ($taskRegistered) {
+    Start-ScheduledTask -TaskName $scheduledTaskName
+} else {
+    Start-Process -FilePath $appPath -WorkingDirectory $installRoot -WindowStyle Hidden
+}
 Write-Host 'Codex Usage Taskbar installed and started.'
 Write-Host "Installed at: $installRoot"

@@ -42,13 +42,17 @@ msbuild .\native\NativeSelfTests.vcxproj /t:Rebuild /p:Configuration=Release /p:
 
 The Release build creates `native-package\CodexUsageTaskbar.exe`, which the
 installer copies into `%LOCALAPPDATA%\Programs\CodexUsageTaskbar`. The
-installer preserves and disables the Windows Widgets button, registers the app
-to start at sign-in, restarts Explorer once when necessary, and starts the
-counter. No administrator privileges or .NET Desktop Runtime are required.
+installer preserves and disables the Windows Widgets button, registers a delayed
+per-user sign-in task, and checks once per minute that the counter is still
+running. It restarts Explorer once when necessary and starts the counter. If task
+registration is blocked by policy, the installer falls back to the per-user Run
+key and Startup folder. No administrator privileges or .NET Desktop Runtime are
+required.
 
 Build artifacts are intentionally excluded from the repository.
 
 ## Uninstall
 
-Run `Uninstall.ps1`. It stops the app, removes its sign-in entries and installed
-files, restores the original Widgets setting, and restarts Explorer.
+Run `Uninstall.ps1`. It stops the app, removes its sign-in task and fallback
+entries, removes installed files, restores the original Widgets setting, and
+restarts Explorer.

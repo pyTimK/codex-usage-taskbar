@@ -8,7 +8,10 @@ $appSettingsPath = 'HKCU:\Software\CodexUsageTaskbar'
 $explorerAdvancedPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
 $runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $startupShortcutPath = Join-Path ([Environment]::GetFolderPath('Startup')) 'Codex Usage Taskbar.lnk'
+$scheduledTaskName = 'Codex Usage Taskbar'
 
+Stop-ScheduledTask -TaskName $scheduledTaskName -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName $scheduledTaskName -Confirm:$false -ErrorAction SilentlyContinue
 Get-Process -Name $appName -ErrorAction SilentlyContinue | Stop-Process -Force
 Remove-ItemProperty -Path $runPath -Name $appName -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $startupShortcutPath -Force -ErrorAction SilentlyContinue
