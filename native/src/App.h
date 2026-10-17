@@ -40,7 +40,7 @@ private:
     void EnsureCounterSurface(int width, int height);
     void ReleaseCounterSurface();
     void UpdateAccessibleTitle();
-    int CounterWidthDip() const noexcept { return snapshot_.fiveHour.present && snapshot_.weekly.present ? 224 : 176; }
+    int CounterWidthDip() const noexcept { return snapshot_.fiveHour.present && snapshot_.weekly.present ? 224 : 148; }
 
     void ShowPopup();
     void ClosePopup();

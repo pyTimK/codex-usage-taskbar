@@ -4,11 +4,11 @@ A lightweight native Windows 11 taskbar companion that displays the Codex limits
 
 ## What it shows
 
-- Remaining percentage and reset countdown for reported 5-hour and weekly windows. Single-window accounts use a compact 176-DIP readout without redundant plan/window labels; absent windows are never presented as zero or unlimited.
+- Remaining percentage and reset countdown for reported 5-hour and weekly windows. Single-window accounts use a compact 148-DIP readout without redundant plan/window labels; absent windows are never presented as zero or unlimited.
 - The complete counter rectangle is clickable, including spaces between text and numbers.
 - Taskbar percentages turn orange at 20% remaining and red at 10% remaining.
 - A compact `↻` indicator at the right edge shows the authoritative available reset-credit count, including zero, or a dash when the count is unavailable.
-- The single-window layout also shows the earliest known reset-credit expiry as `exp Oct 23`. The top-row countdown is the quota-window reset; the bottom-row date is credit expiration.
+- A subtle vertical separator divides the single-window readout into two groups: percentage above quota-reset countdown on the left, reset-credit count above earliest credit-expiry countdown on the right. Both timers use `3d 21h`-style formatting; exact dates remain in the popup.
 - A compact popup with exact reset times, refresh status, and usage-reset availability. The popup adapts its height to the number of reported windows.
 - The available reset count and the earliest known expiration when reset-credit details are supplied.
 - Stable taskbar visibility when switching apps or opening Start and Search, while still yielding to true fullscreen apps.

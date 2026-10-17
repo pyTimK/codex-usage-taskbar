@@ -510,15 +510,19 @@ void App::RenderCounter() {
     } else {
         const auto& limit = snapshot_.weekly.present ? snapshot_.weekly : snapshot_.fiveHour;
         if (limit.present) {
-            draw(std::to_wstring(limit.RemainingRounded()) + L"% left", counterSemibold_.Get(), D2D1::RectF(12, 3, 94, 23), percentBrush(limit));
-            draw(FormatCountdown(limit.resetsAt, now), counterSmall_.Get(), D2D1::RectF(99, 3, 164, 23), secondary.Get());
-        } else draw(hasSnapshot_ ? L"No windows reported" : L"Connecting…", counterRegular_.Get(), D2D1::RectF(12, 3, 164, 23), secondary.Get());
-        draw(L"↻", counterRegular_.Get(), D2D1::RectF(12, 23, 25, 44), secondary.Get());
-        draw(snapshot_.resetCreditsKnown ? std::to_wstring(snapshot_.resetCredits) : L"—", counterRegular_.Get(), D2D1::RectF(28, 23, 52, 44), secondary.Get());
+            draw(std::to_wstring(limit.RemainingRounded()) + L"% left", counterSemibold_.Get(), D2D1::RectF(12, 3, 77, 23), percentBrush(limit));
+        } else draw(hasSnapshot_ ? L"Unknown" : L"Loading…", counterRegular_.Get(), D2D1::RectF(12, 3, 77, 23), secondary.Get());
+        counterTarget_->DrawLine(D2D1::Point2F(82.5f, 11), D2D1::Point2F(82.5f, 37), separator.Get(), 1.0f);
+        draw(L"↻", counterRegular_.Get(), D2D1::RectF(95, 3, 108, 23), secondary.Get());
+        draw(snapshot_.resetCreditsKnown ? std::to_wstring(snapshot_.resetCredits) : L"—", counterSemibold_.Get(), D2D1::RectF(111, 3, 137, 23), primary.Get());
         std::wstring expiry;
         if (!connected_ || snapshot_.stale) expiry = L"offline";
-        else if (snapshot_.resetCreditsKnown && snapshot_.resetCredits > 0) expiry = L"exp " + FormatCreditExpiryShort(snapshot_.earliestCreditExpiry);
-        draw(expiry, counterSmall_.Get(), D2D1::RectF(57, 23, 164, 44), secondary.Get());
+        else if (snapshot_.resetCreditsKnown && snapshot_.resetCredits > 0) expiry = FormatCountdown(snapshot_.earliestCreditExpiry, now);
+        else expiry = L"—";
+        counterSmall_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        draw(limit.present ? FormatCountdown(limit.resetsAt, now) : L"—", counterSmall_.Get(), D2D1::RectF(12, 23, 77, 44), secondary.Get());
+        draw(expiry, counterSmall_.Get(), D2D1::RectF(95, 23, 138, 44), !connected_ || snapshot_.stale ? warning.Get() : secondary.Get());
+        counterSmall_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
     const bool dual = snapshot_.fiveHour.present && snapshot_.weekly.present;
     if (dual) {
