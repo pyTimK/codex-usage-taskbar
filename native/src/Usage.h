@@ -36,6 +36,7 @@ struct UsageSnapshot {
     LimitWindow weekly;
     std::wstring planType;
     int resetCredits = 0;
+    bool resetCreditsKnown = false;
     std::optional<std::int64_t> earliestCreditExpiry;
     std::int64_t updatedAt = 0;
     bool stale = true;
@@ -48,7 +49,9 @@ bool ParseRateLimits(const winrt::Windows::Data::Json::JsonObject& result, Usage
 std::wstring FormatCountdown(const std::optional<std::int64_t>& resetAt, std::int64_t now);
 std::wstring FormatExactReset(const std::optional<std::int64_t>& resetAt);
 std::wstring FormatCreditExpiry(const std::optional<std::int64_t>& expiry);
+std::wstring FormatCreditExpiryShort(const std::optional<std::int64_t>& expiry);
 std::wstring FormatLastUpdated(std::int64_t updatedAt, std::int64_t now);
 std::wstring Capitalize(std::wstring value);
+std::wstring FormatPlanName(const std::wstring& planType);
 bool LoadUsageCache(UsageSnapshot& snapshot);
 void SaveUsageCache(const UsageSnapshot& snapshot);

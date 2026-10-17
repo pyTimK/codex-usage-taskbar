@@ -145,25 +145,26 @@ UsageLevel UsageLevelForRemaining(double remainingPercent) noexcept {
 
 bool ParseRateLimits(const JsonObject& result, UsageSnapshot& snapshot) {
     JsonObject rateLimits{nullptr};
-    if (!TryObject(result, L"rateLimits", rateLimits)) {
-        JsonObject byId{nullptr};
-        if (!TryObject(result, L"rateLimitsByLimitId", byId)) return false;
-        if (!TryObject(byId, L"codex", rateLimits)) {
-            for (auto const& item : byId) {
-                try {
-                    if (item.Value().ValueType() == JsonValueType::Object) {
-                        rateLimits = item.Value().GetObject();
-                        break;
-                    }
-                } catch (...) {}
-            }
-        }
-    }
+    JsonObject byId{nullptr};
+    // The named Codex bucket is authoritative; another model's limits must not
+    // replace it merely because that bucket happens to be first in the map.
+    if (TryObject(result, L"rateLimitsByLimitId", byId)) TryObject(byId, L"codex", rateLimits);
+    if (!rateLimits) TryObject(result, L"rateLimits", rateLimits);
     if (!rateLimits) return false;
+    const auto limitId = ReadString(rateLimits, L"limitId");
+    if (!limitId.empty() && limitId != L"codex") return false;
+    if (!rateLimits.HasKey(L"primary") && !rateLimits.HasKey(L"secondary")) return false;
 
     std::vector<LimitWindow> windows;
     ReadLimit(rateLimits, L"primary", windows);
     ReadLimit(rateLimits, L"secondary", windows);
+    // A valid response with null windows means no quota window was reported,
+    // not zero remaining and not an unlimited allowance.
+    if (windows.empty()) {
+        for (const auto* name : {L"primary", L"secondary"}) {
+            if (rateLimits.HasKey(name) && rateLimits.GetNamedValue(name).ValueType() != JsonValueType::Null) return false;
+        }
+    }
 
     snapshot = {};
     for (const auto& window : windows) {
@@ -177,7 +178,10 @@ bool ParseRateLimits(const JsonObject& result, UsageSnapshot& snapshot) {
     JsonObject credits{nullptr};
     if (TryObject(result, L"rateLimitResetCredits", credits)) {
         double count = 0.0;
-        if (TryNumber(credits, L"availableCount", count)) snapshot.resetCredits = std::max(0, static_cast<int>(std::lround(count)));
+        if (TryNumber(credits, L"availableCount", count)) {
+            snapshot.resetCredits = std::max(0, static_cast<int>(std::lround(count)));
+            snapshot.resetCreditsKnown = true;
+        }
         if (credits.HasKey(L"credits")) {
             try {
                 auto array = credits.GetNamedArray(L"credits");
@@ -194,7 +198,7 @@ bool ParseRateLimits(const JsonObject& result, UsageSnapshot& snapshot) {
             } catch (...) {}
         }
     }
-    return snapshot.fiveHour.present || snapshot.weekly.present;
+    return windows.empty() || snapshot.fiveHour.present || snapshot.weekly.present;
 }
 
 std::wstring FormatCountdown(const std::optional<std::int64_t>& resetAt, std::int64_t now) {
@@ -217,6 +221,12 @@ std::wstring FormatCreditExpiry(const std::optional<std::int64_t>& expiry) {
     return expiry ? FormatLocal(*expiry, true) : L"Expiration unavailable";
 }
 
+std::wstring FormatCreditExpiryShort(const std::optional<std::int64_t>& expiry) {
+    if (!expiry) return L"—";
+    const auto local = FormatLocal(*expiry, true);
+    return local.substr(0, local.find(L','));
+}
+
 std::wstring FormatLastUpdated(std::int64_t updatedAt, std::int64_t now) {
     if (updatedAt <= 0) return L"Waiting for Codex";
     auto elapsed = std::max<std::int64_t>(0, now - updatedAt);
@@ -228,6 +238,11 @@ std::wstring FormatLastUpdated(std::int64_t updatedAt, std::int64_t now) {
 std::wstring Capitalize(std::wstring value) {
     if (!value.empty()) value[0] = static_cast<wchar_t>(towupper(value[0]));
     return value;
+}
+
+std::wstring FormatPlanName(const std::wstring& planType) {
+    if (planType == L"prolite" || planType == L"pro") return L"Pro";
+    return Capitalize(planType);
 }
 
 bool LoadUsageCache(UsageSnapshot& snapshot) {
@@ -243,12 +258,15 @@ bool LoadUsageCache(UsageSnapshot& snapshot) {
         if (TryObject(root, L"week", value)) snapshot.weekly = LimitFromJson(value);
         snapshot.planType = ReadString(root, L"plan");
         double number = 0.0;
-        if (TryNumber(root, L"credits", number)) snapshot.resetCredits = std::max(0, static_cast<int>(std::lround(number)));
+        if (TryNumber(root, L"credits", number)) {
+            snapshot.resetCredits = std::max(0, static_cast<int>(std::lround(number)));
+            snapshot.resetCreditsKnown = true;
+        }
         if (TryNumber(root, L"expiry", number) && number > 0) snapshot.earliestCreditExpiry = static_cast<std::int64_t>(number);
         if (TryNumber(root, L"updated", number)) snapshot.updatedAt = static_cast<std::int64_t>(number);
         snapshot.stale = true;
         snapshot.error = L"Waiting for a fresh Codex reading.";
-        return snapshot.fiveHour.present || snapshot.weekly.present;
+        return snapshot.updatedAt > 0;
     } catch (...) {
         return false;
     }
@@ -264,7 +282,7 @@ void SaveUsageCache(const UsageSnapshot& snapshot) {
         root.Insert(L"five", LimitToJson(snapshot.fiveHour));
         root.Insert(L"week", LimitToJson(snapshot.weekly));
         root.Insert(L"plan", JsonValue::CreateStringValue(snapshot.planType));
-        root.Insert(L"credits", JsonValue::CreateNumberValue(snapshot.resetCredits));
+        if (snapshot.resetCreditsKnown) root.Insert(L"credits", JsonValue::CreateNumberValue(snapshot.resetCredits));
         if (snapshot.earliestCreditExpiry) root.Insert(L"expiry", JsonValue::CreateNumberValue(static_cast<double>(*snapshot.earliestCreditExpiry)));
         root.Insert(L"updated", JsonValue::CreateNumberValue(static_cast<double>(snapshot.updatedAt)));
         auto utf8 = WideToUtf8(std::wstring(root.Stringify()));

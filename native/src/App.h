@@ -40,6 +40,7 @@ private:
     void EnsureCounterSurface(int width, int height);
     void ReleaseCounterSurface();
     void UpdateAccessibleTitle();
+    int CounterWidthDip() const noexcept { return snapshot_.fiveHour.present && snapshot_.weekly.present ? 224 : 176; }
 
     void ShowPopup();
     void ClosePopup();
@@ -52,6 +53,8 @@ private:
     void InvokePopupControl(PopupControl control);
     void AdvancePopupFocus(bool backwards);
     void AnimatePopup();
+    int PopupHeightDip() const noexcept { return snapshot_.fiveHour.present && snapshot_.weekly.present ? 382 : 334; }
+    float PopupFooterY() const noexcept { return static_cast<float>(PopupHeightDip() - 48); }
 
     void ApplySnapshot(UsageSnapshot snapshot);
     void ApplyConnection(bool connected, std::wstring message);
@@ -104,6 +107,8 @@ private:
     ULONGLONG popupAnimationStart_ = 0;
     int popupFinalY_ = 0;
     bool popupTrackingMouse_ = false;
+    bool popupKeyboardFocus_ = false;
+    bool detailsPreview_ = false;
 
     std::unique_ptr<CodexClient> client_;
     bool shuttingDown_ = false;

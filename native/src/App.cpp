@@ -25,7 +25,6 @@ constexpr UINT TimerRepair1 = 101;
 constexpr UINT TimerRepair2 = 102;
 constexpr UINT TimerRepair3 = 103;
 constexpr UINT TimerStartupPopup = 999;
-constexpr int CounterWidthDip = 232;
 
 D2D1_COLOR_F Color(BYTE red, BYTE green, BYTE blue, BYTE alpha = 255) {
     return D2D1::ColorF(red / 255.0f, green / 255.0f, blue / 255.0f, alpha / 255.0f);
@@ -80,6 +79,7 @@ App::~App() {
 }
 
 int App::Run(bool showDetailsOnLoad) {
+    detailsPreview_ = showDetailsOnLoad;
     LogEvent(L"process starting");
     if (!InitializeGraphics()) {
         LogEvent(L"startup failed: graphics initialization");
@@ -135,7 +135,7 @@ bool App::InitializeGraphics() {
         FAILED(create(12.0f, DWRITE_FONT_WEIGHT_REGULAR, popupBody_)) ||
         FAILED(create(12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, popupBodySemibold_)) ||
         FAILED(create(11.5f, DWRITE_FONT_WEIGHT_REGULAR, popupMuted_)) ||
-        FAILED(create(20.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, popupPercent_))) return false;
+        FAILED(create(24.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, popupPercent_))) return false;
 
     SetFormatDefaults(counterRegular_.Get());
     SetFormatDefaults(counterSemibold_.Get());
@@ -308,7 +308,7 @@ void App::PositionCounter(bool forceZOrder) {
     }
     dpi_ = GetDpiForWindow(taskbar);
     if (!dpi_) dpi_ = 96;
-    int desiredWidth = std::min(MulDiv(CounterWidthDip, static_cast<int>(dpi_), 96), static_cast<int>((rectangle.right - rectangle.left) / 3));
+    int desiredWidth = std::min(MulDiv(CounterWidthDip(), static_cast<int>(dpi_), 96), static_cast<int>((rectangle.right - rectangle.left) / 3));
     bool changed = !hasPlacement_ || !RectEqual(lastTaskbarRect_, rectangle) || lastCounterWidth_ != desiredWidth;
     if (!changed && !forceZOrder && counterVisible_) return;
 
@@ -476,7 +476,7 @@ void App::RenderCounter() {
         ComPtr<ID2D1SolidColorBrush> hover;
         auto color = lightTheme_ ? Color(0, 0, 0, 18) : Color(255, 255, 255, 22);
         counterTarget_->CreateSolidColorBrush(color, hover.GetAddressOf());
-        counterTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(2, 2, 230, 46), 5, 5), hover.Get());
+        counterTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(3, 3, CounterWidthDip() - 3.0f, 45), 6, 6), hover.Get());
     }
     auto primaryColor = lightTheme_ ? Color(30, 30, 30) : Color(244, 244, 244);
     auto secondaryColor = lightTheme_ ? Color(85, 85, 85) : Color(189, 189, 189);
@@ -489,8 +489,6 @@ void App::RenderCounter() {
     auto draw = [&](const std::wstring& text, IDWriteTextFormat* format, D2D1_RECT_F rect, ID2D1Brush* brush) {
         counterTarget_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), format, rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     };
-    std::wstring fivePercent = snapshot_.fiveHour.present ? std::to_wstring(snapshot_.fiveHour.RemainingRounded()) + L"% left" : L"—";
-    std::wstring weekPercent = snapshot_.weekly.present ? std::to_wstring(snapshot_.weekly.RemainingRounded()) + L"% left" : L"—";
     auto percentBrush = [&](const LimitWindow& limit) -> ID2D1Brush* {
         if (!limit.present) return primary.Get();
         switch (UsageLevelForRemaining(limit.Remaining())) {
@@ -500,16 +498,35 @@ void App::RenderCounter() {
         }
     };
     auto now = UnixNow();
-    draw(L"5h", counterRegular_.Get(), D2D1::RectF(10, 3, 46, 23), secondary.Get());
-    draw(fivePercent, counterSemibold_.Get(), D2D1::RectF(46, 3, 126, 23), percentBrush(snapshot_.fiveHour));
-    draw(FormatCountdown(snapshot_.fiveHour.resetsAt, now), counterSmall_.Get(), D2D1::RectF(122, 3, 180, 23), secondary.Get());
-    draw(L"Week", counterRegular_.Get(), D2D1::RectF(10, 23, 46, 44), secondary.Get());
-    draw(weekPercent, counterSemibold_.Get(), D2D1::RectF(46, 23, 126, 44), percentBrush(snapshot_.weekly));
-    if (!connected_) counterTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(129, 33.5f), 2.5f, 2.5f), warning.Get());
-    draw(FormatCountdown(snapshot_.weekly.resetsAt, now), counterSmall_.Get(), D2D1::RectF(134, 23, 180, 44), secondary.Get());
-    counterTarget_->DrawLine(D2D1::Point2F(190, 9), D2D1::Point2F(190, 39), separator.Get(), 1.0f);
-    draw(L"↻", counterRegular_.Get(), D2D1::RectF(198, 14, 212, 34), secondary.Get());
-    draw(std::to_wstring(snapshot_.resetCredits), counterSemibold_.Get(), D2D1::RectF(212, 14, 230, 34), primary.Get());
+    auto drawRow = [&](const wchar_t* label, const LimitWindow& limit, float y) {
+        draw(label, counterRegular_.Get(), D2D1::RectF(10, y, 46, y + 20), secondary.Get());
+        draw(std::to_wstring(limit.RemainingRounded()) + L"% left", counterSemibold_.Get(),
+            D2D1::RectF(46, y, 126, y + 20), percentBrush(limit));
+        draw(FormatCountdown(limit.resetsAt, now), counterSmall_.Get(), D2D1::RectF(130, y, 180, y + 20), secondary.Get());
+    };
+    if (snapshot_.fiveHour.present && snapshot_.weekly.present) {
+        drawRow(L"5h", snapshot_.fiveHour, 3);
+        drawRow(L"Week", snapshot_.weekly, 23);
+    } else {
+        const auto& limit = snapshot_.weekly.present ? snapshot_.weekly : snapshot_.fiveHour;
+        if (limit.present) {
+            draw(std::to_wstring(limit.RemainingRounded()) + L"% left", counterSemibold_.Get(), D2D1::RectF(12, 3, 94, 23), percentBrush(limit));
+            draw(FormatCountdown(limit.resetsAt, now), counterSmall_.Get(), D2D1::RectF(99, 3, 164, 23), secondary.Get());
+        } else draw(hasSnapshot_ ? L"No windows reported" : L"Connecting…", counterRegular_.Get(), D2D1::RectF(12, 3, 164, 23), secondary.Get());
+        draw(L"↻", counterRegular_.Get(), D2D1::RectF(12, 23, 25, 44), secondary.Get());
+        draw(snapshot_.resetCreditsKnown ? std::to_wstring(snapshot_.resetCredits) : L"—", counterRegular_.Get(), D2D1::RectF(28, 23, 52, 44), secondary.Get());
+        std::wstring expiry;
+        if (!connected_ || snapshot_.stale) expiry = L"offline";
+        else if (snapshot_.resetCreditsKnown && snapshot_.resetCredits > 0) expiry = L"exp " + FormatCreditExpiryShort(snapshot_.earliestCreditExpiry);
+        draw(expiry, counterSmall_.Get(), D2D1::RectF(57, 23, 164, 44), secondary.Get());
+    }
+    const bool dual = snapshot_.fiveHour.present && snapshot_.weekly.present;
+    if (dual) {
+        counterTarget_->DrawLine(D2D1::Point2F(188, 15), D2D1::Point2F(188, 33), separator.Get(), 1.0f);
+        if (!connected_ || snapshot_.stale) counterTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(184, 24), 2, 2), warning.Get());
+        draw(L"↻", counterRegular_.Get(), D2D1::RectF(195, 14, 207, 34), secondary.Get());
+        draw(snapshot_.resetCreditsKnown ? std::to_wstring(snapshot_.resetCredits) : L"—", counterSemibold_.Get(), D2D1::RectF(207, 14, 223, 34), primary.Get());
+    }
     HRESULT drawResult = counterTarget_->EndDraw();
     if (drawResult == D2DERR_RECREATE_TARGET) { ReleaseCounterSurface(); hasPlacement_ = false; return; }
 
@@ -522,11 +539,13 @@ void App::RenderCounter() {
 
 void App::UpdateAccessibleTitle() {
     auto now = UnixNow();
-    std::wstring title = L"Codex usage. 5-hour ";
-    title += snapshot_.fiveHour.present ? std::to_wstring(snapshot_.fiveHour.RemainingRounded()) + L" percent left, resets in " + FormatCountdown(snapshot_.fiveHour.resetsAt, now) : L"unavailable";
-    title += L". Weekly ";
-    title += snapshot_.weekly.present ? std::to_wstring(snapshot_.weekly.RemainingRounded()) + L" percent left, resets in " + FormatCountdown(snapshot_.weekly.resetsAt, now) : L"unavailable";
-    title += L". Usage resets " + std::to_wstring(snapshot_.resetCredits) + L" available";
+    std::wstring title = L"Codex usage";
+    if (snapshot_.fiveHour.present) title += L". 5-hour " + std::to_wstring(snapshot_.fiveHour.RemainingRounded()) + L" percent left, resets in " + FormatCountdown(snapshot_.fiveHour.resetsAt, now);
+    if (snapshot_.weekly.present) title += L". Weekly " + std::to_wstring(snapshot_.weekly.RemainingRounded()) + L" percent left, resets in " + FormatCountdown(snapshot_.weekly.resetsAt, now);
+    if (!snapshot_.fiveHour.present && !snapshot_.weekly.present) title += L". No windows reported";
+    title += snapshot_.resetCreditsKnown ? L". Usage resets " + std::to_wstring(snapshot_.resetCredits) + L" available" : L". Usage resets unavailable";
+    if (snapshot_.resetCreditsKnown && snapshot_.resetCredits > 0) title += L". Earliest reset-credit expiry: " + FormatCreditExpiry(snapshot_.earliestCreditExpiry);
+    if (!connected_ || snapshot_.stale) title += L". Offline, saved reading";
     SetWindowTextW(counter_, title.c_str());
 }
 
@@ -534,15 +553,16 @@ void App::ShowPopup() {
     if (popup_) { ClosePopup(); return; }
     dpi_ = taskbar_ ? GetDpiForWindow(taskbar_) : dpi_;
     int width = MulDiv(356, static_cast<int>(dpi_), 96);
-    int height = MulDiv(382, static_cast<int>(dpi_), 96);
+    int height = MulDiv(PopupHeightDip(), static_cast<int>(dpi_), 96);
     popup_ = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+        (detailsPreview_ ? WS_EX_APPWINDOW : WS_EX_TOOLWINDOW) | WS_EX_TOPMOST | WS_EX_LAYERED,
         PopupClass, L"Codex usage details", WS_POPUP,
         0, 0, width, height, counter_, nullptr, instance_, this);
     if (!popup_) return;
     popupHover_ = PopupControl::None;
     popupPressed_ = PopupControl::None;
     popupFocus_ = PopupControl::Refresh;
+    popupKeyboardFocus_ = false;
     refreshing_ = false;
     ConfigurePopupDwm();
     PositionPopup();
@@ -567,7 +587,7 @@ void App::PositionPopup() {
     RECT taskbarRect{};
     if (!GetWindowRect(taskbar_, &taskbarRect)) return;
     int width = MulDiv(356, static_cast<int>(dpi_), 96);
-    int height = MulDiv(382, static_cast<int>(dpi_), 96);
+    int height = MulDiv(PopupHeightDip(), static_cast<int>(dpi_), 96);
     int x = taskbarRect.left + MulDiv(6, static_cast<int>(dpi_), 96);
     popupFinalY_ = taskbarRect.top - height - MulDiv(2, static_cast<int>(dpi_), 96);
     SetWindowPos(popup_, HWND_TOPMOST, x, popupFinalY_, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -604,7 +624,7 @@ void App::RenderPopup() {
     auto primaryColor = lightTheme_ ? Color(28, 28, 28) : Color(248, 248, 248);
     auto secondaryColor = lightTheme_ ? Color(85, 85, 85) : Color(184, 184, 184);
     auto mutedColor = lightTheme_ ? Color(112, 112, 112) : Color(140, 140, 140);
-    ComPtr<ID2D1SolidColorBrush> primary, secondary, muted, border, accent, track, success, warning, card;
+    ComPtr<ID2D1SolidColorBrush> primary, secondary, muted, border, accent, track, success, warning;
     popupTarget_->CreateSolidColorBrush(primaryColor, primary.GetAddressOf());
     popupTarget_->CreateSolidColorBrush(secondaryColor, secondary.GetAddressOf());
     popupTarget_->CreateSolidColorBrush(mutedColor, muted.GetAddressOf());
@@ -613,27 +633,26 @@ void App::RenderPopup() {
     popupTarget_->CreateSolidColorBrush(lightTheme_ ? Color(0, 0, 0, 18) : Color(255, 255, 255, 38), track.GetAddressOf());
     popupTarget_->CreateSolidColorBrush(Color(89, 194, 140), success.GetAddressOf());
     popupTarget_->CreateSolidColorBrush(Color(255, 184, 107), warning.GetAddressOf());
-    popupTarget_->CreateSolidColorBrush(lightTheme_ ? Color(0, 0, 0, 8) : Color(255, 255, 255, 18), card.GetAddressOf());
 
     popupTarget_->BeginDraw();
     popupTarget_->SetTransform(D2D1::Matrix3x2F::Identity());
     popupTarget_->Clear(lightTheme_ ? Color(245, 245, 245) : Color(41, 41, 41));
-    popupTarget_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, 355.5f, 381.5f), 14, 14), border.Get(), 1.0f);
+    popupTarget_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, 355.5f, static_cast<float>(PopupHeightDip()) - 0.5f), 14, 14), border.Get(), 1.0f);
     auto draw = [&](const std::wstring& text, IDWriteTextFormat* format, D2D1_RECT_F rect, ID2D1Brush* brush) {
         popupTarget_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), format, rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     };
     draw(L"Codex usage", popupTitle_.Get(), D2D1::RectF(20, 14, 250, 42), primary.Get());
     popupTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(23, 52), 3, 3), connected_ ? success.Get() : warning.Get());
     std::wstring status = connected_ ? L"Live" : L"Offline";
-    if (!snapshot_.planType.empty()) status += L" · " + Capitalize(snapshot_.planType);
+    if (!snapshot_.planType.empty()) status += L" · " + FormatPlanName(snapshot_.planType);
     draw(status, popupMuted_.Get(), D2D1::RectF(31, 42, 250, 62), secondary.Get());
 
     auto drawButton = [&](PopupControl control, D2D1_RECT_F rectangle, const std::wstring& text) {
         bool hover = popupHover_ == control;
         bool pressed = popupPressed_ == control;
-        bool focused = popupFocus_ == control;
+        bool focused = popupKeyboardFocus_ && popupFocus_ == control;
         ComPtr<ID2D1SolidColorBrush> fill;
-        BYTE alpha = pressed ? 52 : hover ? 38 : 24;
+        BYTE alpha = pressed ? 40 : hover ? 24 : control == PopupControl::Refresh ? 14 : 0;
         popupTarget_->CreateSolidColorBrush(lightTheme_ ? Color(0, 0, 0, alpha) : Color(255, 255, 255, alpha), fill.GetAddressOf());
         popupTarget_->FillRoundedRectangle(D2D1::RoundedRect(rectangle, 7, 7), fill.Get());
         if (focused) popupTarget_->DrawRoundedRectangle(D2D1::RoundedRect(rectangle, 7, 7), accent.Get(), 1.2f);
@@ -668,23 +687,38 @@ void App::RenderPopup() {
         }
     };
     popupBody_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-    drawLimit(L"5-hour limit", snapshot_.fiveHour, 76);
-    drawLimit(L"Weekly limit", snapshot_.weekly, 145);
+    if (snapshot_.fiveHour.present && snapshot_.weekly.present) {
+        drawLimit(L"5-hour limit", snapshot_.fiveHour, 76);
+        drawLimit(L"Weekly limit", snapshot_.weekly, 145);
+    } else {
+        if (snapshot_.weekly.present) drawLimit(L"Weekly limit", snapshot_.weekly, 76);
+        else if (snapshot_.fiveHour.present) drawLimit(L"5-hour limit", snapshot_.fiveHour, 76);
+        else draw(L"No quota windows reported", popupBodySemibold_.Get(), D2D1::RectF(20, 76, 336, 103), primary.Get());
+        const auto explanation = !hasSnapshot_ ? L"Waiting for account limits…"
+            : !snapshot_.fiveHour.present && snapshot_.weekly.present ? L"No 5-hour window reported by Codex."
+            : snapshot_.fiveHour.present ? L"No weekly window reported by Codex."
+            : L"Missing limits do not mean unlimited usage.";
+        draw(explanation, popupMuted_.Get(), D2D1::RectF(20, 138, 336, 158), muted.Get());
+    }
 
-    popupTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(20, 216, 336, 276), 9, 9), card.Get());
-    draw(L"Usage resets", popupBodySemibold_.Get(), D2D1::RectF(32, 224, 190, 244), primary.Get());
-    std::wstring expiry = snapshot_.resetCredits == 0 ? L"No active expiration" : L"Earliest expires " + FormatCreditExpiry(snapshot_.earliestCreditExpiry);
-    draw(expiry, popupMuted_.Get(), D2D1::RectF(32, 245, 245, 265), muted.Get());
+    const float offset = static_cast<float>(382 - PopupHeightDip());
+    popupTarget_->DrawLine(D2D1::Point2F(20, 216 - offset), D2D1::Point2F(336, 216 - offset), border.Get(), 0.5f);
+    draw(L"Usage resets", popupBodySemibold_.Get(), D2D1::RectF(20, 226 - offset, 190, 248 - offset), primary.Get());
+    std::wstring expiry = !snapshot_.resetCreditsKnown ? L"Reset availability not reported"
+        : snapshot_.resetCredits == 0 ? L"No active expiration"
+        : snapshot_.earliestCreditExpiry ? L"Expires " + FormatCreditExpiry(snapshot_.earliestCreditExpiry) : L"Expiration unavailable";
+    draw(expiry, popupMuted_.Get(), D2D1::RectF(20, 250 - offset, 336, 270 - offset), muted.Get());
     popupBodySemibold_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-    draw(std::to_wstring(snapshot_.resetCredits) + L" available", popupBodySemibold_.Get(), D2D1::RectF(230, 228, 324, 260), secondary.Get());
+    draw(snapshot_.resetCreditsKnown ? std::to_wstring(snapshot_.resetCredits) + L" available" : L"Unavailable", popupBodySemibold_.Get(), D2D1::RectF(230, 226 - offset, 336, 248 - offset), secondary.Get());
     popupBodySemibold_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
 
     std::wstring error = !connected_ ? connectionMessage_ : snapshot_.stale ? snapshot_.error : L"";
-    if (!error.empty()) draw(error, popupMuted_.Get(), D2D1::RectF(20, 286, 336, 324), warning.Get());
-    draw(FormatLastUpdated(snapshot_.updatedAt, UnixNow()), popupMuted_.Get(), D2D1::RectF(20, 334, 192, 366), muted.Get());
+    if (!error.empty()) draw(error, popupMuted_.Get(), D2D1::RectF(20, 286 - offset, 336, 324 - offset), warning.Get());
+    const float footerY = PopupFooterY();
+    draw(FormatLastUpdated(snapshot_.updatedAt, UnixNow()), popupMuted_.Get(), D2D1::RectF(20, footerY, 192, footerY + 32), muted.Get());
     popupBody_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-    drawButton(PopupControl::Refresh, D2D1::RectF(194, 334, 268, 366), refreshing_ ? L"Refreshing…" : L"Refresh");
-    drawButton(PopupControl::Dashboard, D2D1::RectF(274, 334, 344, 366), L"Dashboard");
+    drawButton(PopupControl::Refresh, D2D1::RectF(194, footerY, 268, footerY + 32), refreshing_ ? L"Refreshing…" : L"Refresh");
+    drawButton(PopupControl::Dashboard, D2D1::RectF(274, footerY, 344, footerY + 32), L"Dashboard");
     popupBody_->SetTextAlignment(originalAlignment);
 
     HRESULT result = popupTarget_->EndDraw();
@@ -693,8 +727,9 @@ void App::RenderPopup() {
 
 App::PopupControl App::HitPopupControl(float x, float y) const {
     if (x >= 308 && x <= 340 && y >= 14 && y <= 46) return PopupControl::Close;
-    if (x >= 194 && x <= 268 && y >= 334 && y <= 366) return PopupControl::Refresh;
-    if (x >= 274 && x <= 344 && y >= 334 && y <= 366) return PopupControl::Dashboard;
+    const float footerY = PopupFooterY();
+    if (x >= 194 && x <= 268 && y >= footerY && y <= footerY + 32) return PopupControl::Refresh;
+    if (x >= 274 && x <= 344 && y >= footerY && y <= footerY + 32) return PopupControl::Dashboard;
     return PopupControl::None;
 }
 
@@ -764,6 +799,7 @@ LRESULT App::PopupMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPara
     case WM_MOUSELEAVE:
         popupTrackingMouse_ = false; popupHover_ = PopupControl::None; RenderPopup(); return 0;
     case WM_LBUTTONDOWN: {
+        popupKeyboardFocus_ = false;
         SetCapture(window);
         popupPressed_ = HitPopupControl(static_cast<float>(GET_X_LPARAM(lParam)) / Scale(), static_cast<float>(GET_Y_LPARAM(lParam)) / Scale());
         if (popupPressed_ != PopupControl::None) popupFocus_ = popupPressed_;
@@ -778,7 +814,7 @@ LRESULT App::PopupMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPara
     }
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE) ClosePopup();
-        else if (wParam == VK_TAB) AdvancePopupFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+        else if (wParam == VK_TAB) { popupKeyboardFocus_ = true; AdvancePopupFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0); }
         else if (wParam == VK_RETURN || wParam == VK_SPACE) InvokePopupControl(popupFocus_);
         return 0;
     case WM_ACTIVATE:
@@ -803,8 +839,9 @@ void App::ApplySnapshot(UsageSnapshot snapshot) {
     refreshing_ = false;
     connectionMessage_.clear();
     SaveUsageCache(snapshot_);
+    PositionCounter();
     RenderCounter();
-    if (popup_) RenderPopup();
+    if (popup_) { PositionPopup(); RenderPopup(); }
 }
 
 void App::ApplyConnection(bool connected, std::wstring message) {

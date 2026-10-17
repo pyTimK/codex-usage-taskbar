@@ -1,5 +1,7 @@
 #include "..\src\Usage.h"
+#include "..\src\CodexClient.h"
 
+#include <condition_variable>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -47,6 +49,62 @@ void TestAlternativeShapeAndMissingBucket() {
     Expect(!snapshot.earliestCreditExpiry, "count-only credits have unavailable expiration");
 }
 
+void TestWeeklyOnlyProAndPlanTransition() {
+    UsageSnapshot snapshot;
+    Expect(ParseRateLimits(JsonObject::Parse(LR"({"rateLimits":{"primary":{"usedPercent":40,"windowDurationMins":300},"secondary":{"usedPercent":12,"windowDurationMins":10080},"planType":"plus"}})"), snapshot), "Plus fixture should parse");
+    Expect(ParseRateLimits(JsonObject::Parse(LR"({
+      "rateLimits":{"primary":{"usedPercent":99,"windowDurationMins":300},"planType":"plus"},
+      "rateLimitsByLimitId":{"codex":{"limitId":"codex","primary":{"usedPercent":0,"windowDurationMins":10080,"resetsAt":2000500000},"secondary":null,"planType":"prolite"}},
+      "rateLimitResetCredits":{"availableCount":3,"credits":null}
+    })"), snapshot), "weekly-only Pro should parse");
+    Expect(!snapshot.fiveHour.present && !snapshot.fiveHour.resetsAt, "old five-hour quota must be removed after upgrade");
+    Expect(snapshot.weekly.present && snapshot.weekly.RemainingRounded() == 100, "weekly primary must map by duration");
+    Expect(snapshot.planType == L"prolite" && FormatPlanName(snapshot.planType) == L"Pro", "Pro plan name should be readable");
+    Expect(snapshot.resetCreditsKnown && snapshot.resetCredits == 3, "reset count must survive a plan transition");
+    Expect(!snapshot.stale && snapshot.updatedAt > 0, "valid weekly-only usage is a fresh reading");
+}
+
+void TestUnreportedAndUnsupportedLimits() {
+    UsageSnapshot snapshot;
+    Expect(ParseRateLimits(JsonObject::Parse(LR"({"rateLimits":{"primary":null,"secondary":null,"planType":"pro"},"rateLimitResetCredits":null})"), snapshot), "explicitly absent windows are valid");
+    Expect(!snapshot.fiveHour.present && !snapshot.weekly.present, "absent windows must stay absent");
+    Expect(!snapshot.resetCreditsKnown, "unreported resets must not be displayed as zero");
+    Expect(!ParseRateLimits(JsonObject::Parse(LR"({"rateLimitsByLimitId":{"other-model":{"primary":{"usedPercent":20,"windowDurationMins":10080}}}})"), snapshot), "another model must not become Codex usage");
+    Expect(!ParseRateLimits(JsonObject::Parse(LR"({"rateLimits":{"primary":{"windowDurationMins":10080}}})"), snapshot), "malformed windows must not be treated as absent");
+    Expect(!ParseRateLimits(JsonObject::Parse(LR"({"rateLimits":{"primary":{"usedPercent":2,"windowDurationMins":15}}})"), snapshot), "unknown duration must report incompatibility");
+}
+
+void TestLiveConnection() {
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool received = false;
+    int readings = 0;
+    UsageSnapshot reading;
+    CodexClient client([&](UsageSnapshot snapshot) {
+        std::scoped_lock lock(mutex);
+        reading = std::move(snapshot);
+        received = true;
+        ++readings;
+        ready.notify_all();
+    }, [](bool, std::wstring) {});
+    client.Start();
+    {
+        std::unique_lock lock(mutex);
+        ready.wait_for(lock, std::chrono::seconds(30), [&] { return received; });
+    }
+    client.Refresh();
+    {
+        std::unique_lock lock(mutex);
+        ready.wait_for(lock, std::chrono::seconds(25), [&] { return readings >= 2; });
+    }
+    client.Stop();
+    Expect(received && !reading.stale, "native client must receive fresh authenticated usage within 30s");
+    Expect(readings >= 2, "manual refresh must receive a second authenticated reading");
+    std::wcout << L"LIVE plan=" << reading.planType << L" fiveHour=" << reading.fiveHour.present
+        << L" weekly=" << reading.weekly.present << L" weeklyRemaining=" << reading.weekly.RemainingRounded()
+        << L" resetsKnown=" << reading.resetCreditsKnown << L" resets=" << reading.resetCredits << L"\n";
+}
+
 void TestCountdownBoundaries() {
     const std::int64_t now = 1'000'000;
     Expect(FormatCountdown(now, now) == L"now", "elapsed countdown should be now");
@@ -54,6 +112,10 @@ void TestCountdownBoundaries() {
     Expect(FormatCountdown(now + 3'900, now) == L"1h 5m", "hour countdown should format");
     Expect(FormatCountdown(now + 90'000, now) == L"1d 1h", "day countdown should format");
     Expect(FormatCountdown(std::nullopt, now) == L"—", "missing countdown should be dash");
+    Expect(FormatCreditExpiryShort(std::nullopt) == L"—", "missing credit expiry should be a dash");
+    const auto shortExpiry = FormatCreditExpiryShort(2'000'000'000);
+    Expect(!shortExpiry.empty() && shortExpiry.find(L'·') == std::wstring::npos && shortExpiry.find(L',') == std::wstring::npos,
+        "compact credit expiry should contain only the local month and day");
 }
 
 void TestUsageLevelBoundaries() {
@@ -66,17 +128,25 @@ void TestUsageLevelBoundaries() {
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     try {
         TestParsing();
         std::cout << "PASS  Parses rate-limit windows and reset credits\n";
         TestAlternativeShapeAndMissingBucket();
         std::cout << "PASS  Handles alternate shapes, clamping, missing buckets, and count-only credits\n";
+        TestWeeklyOnlyProAndPlanTransition();
+        std::cout << "PASS  Weekly-only Pro, bucket precedence, and Plus-to-Pro transition\n";
+        TestUnreportedAndUnsupportedLimits();
+        std::cout << "PASS  Unreported limits, unknown resets, and unsupported responses\n";
         TestCountdownBoundaries();
         std::cout << "PASS  Formats countdown boundaries\n";
         TestUsageLevelBoundaries();
         std::cout << "PASS  Applies normal, orange, and red usage thresholds\n";
+        if (argc > 1 && std::string(argv[1]) == "--live") {
+            TestLiveConnection();
+            std::cout << "PASS  Authenticated native app-server connection\n";
+        }
         std::cout << "\nAll native self-tests passed.\n";
         return 0;
     } catch (const std::exception& error) {

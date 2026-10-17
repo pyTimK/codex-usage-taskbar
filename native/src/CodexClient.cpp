@@ -74,7 +74,7 @@ void CodexClient::Run() {
         retry = connected ? 0 : std::min(retry + 1, retrySeconds.size() - 1);
         auto delay = retrySeconds[retry];
         stateCallback_(false, L"Codex is unavailable. Retrying in " + std::to_wstring(delay) + L"s.");
-        for (int elapsed = 0; elapsed < delay * 10 && !stopping_; ++elapsed) Sleep(100);
+        for (int elapsed = 0; elapsed < delay * 10 && !stopping_ && !refreshRequested_.load(); ++elapsed) Sleep(100);
     }
 }
 
@@ -140,19 +140,30 @@ bool CodexClient::RunConnection() {
     unsigned long long nextRequest = 2;
     ULONGLONG startedAt = GetTickCount64();
     ULONGLONG nextPoll = startedAt + 60'000;
+    ULONGLONG rateRequestStarted = 0;
+    unsigned long long pendingRateRequest = 0;
     std::string buffered;
     WriteUtf8Line(parentInputWrite,
         R"({"method":"initialize","id":1,"params":{"clientInfo":{"name":"codex_usage_taskbar_native","title":"Codex Usage Taskbar","version":"2.0.0"}}})");
 
     auto sendRateLimits = [&] {
-        auto request = std::string{"{\"method\":\"account/rateLimits/read\",\"id\":"} + std::to_string(nextRequest++) + "}";
+        pendingRateRequest = nextRequest++;
+        rateRequestStarted = GetTickCount64();
+        auto request = std::string{"{\"method\":\"account/rateLimits/read\",\"id\":"} + std::to_string(pendingRateRequest) + "}";
         return WriteUtf8Line(parentInputWrite, request);
     };
 
     while (!stopping_) {
         if (WaitForSingleObject(process.hProcess, 25) == WAIT_OBJECT_0) break;
         auto nowTicks = GetTickCount64();
-        if (initialized && (refreshRequested_.exchange(false) || nowTicks >= nextPoll)) {
+        if (pendingRateRequest && nowTicks - rateRequestStarted > 20'000) {
+            stateCallback_(false, L"Codex usage timed out. Reconnecting…");
+            break;
+        }
+        if (initialized && !pendingRateRequest && (refreshRequested_.exchange(false) || nowTicks >= nextPoll)) {
+            // Desktop updates install new versioned executables while the old
+            // child may still be alive. Reconnect using the current installation.
+            if (FindCodexExecutable() != executable) break;
             if (!sendRateLimits()) break;
             nextPoll = nowTicks + 60'000;
         }
@@ -182,22 +193,26 @@ bool CodexClient::RunConnection() {
                 if (root.HasKey(L"id")) {
                     auto id = static_cast<unsigned long long>(root.GetNamedNumber(L"id", 0));
                     if (root.HasKey(L"error")) {
-                        stateCallback_(false, L"Codex returned an error. Showing the last available reading.");
+                        if (id == pendingRateRequest) pendingRateRequest = 0;
+                        stateCallback_(false, L"Codex could not read usage. Check sign-in, then refresh.");
                         continue;
                     }
                     if (id == 1 && root.HasKey(L"result")) {
                         WriteUtf8Line(parentInputWrite, R"({"method":"initialized","params":{}})");
                         initialized = true;
-                        everConnected = true;
-                        stateCallback_(true, {});
+                        stateCallback_(false, L"Reading account limits…");
                         sendRateLimits();
                         continue;
                     }
-                    if (id > 1 && root.HasKey(L"result")) {
+                    if (id == pendingRateRequest && root.HasKey(L"result")) {
+                        pendingRateRequest = 0;
                         UsageSnapshot snapshot;
                         if (ParseRateLimits(root.GetNamedObject(L"result"), snapshot)) {
+                            everConnected = true;
                             snapshotCallback_(snapshot);
                             stateCallback_(true, {});
+                        } else {
+                            stateCallback_(false, L"Codex returned unsupported limits. See Dashboard.");
                         }
                     }
                     continue;
@@ -225,15 +240,15 @@ bool CodexClient::RunConnection() {
 std::wstring CodexClient::FindCodexExecutable() const {
     wchar_t found[32768]{};
     DWORD length = SearchPathW(nullptr, L"codex.exe", nullptr, ARRAYSIZE(found), found, nullptr);
-    if (length > 0 && length < ARRAYSIZE(found)) return found;
+    const std::wstring pathFallback = length > 0 && length < ARRAYSIZE(found) ? found : L"";
 
     PWSTR localRaw = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &localRaw))) return {};
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &localRaw))) return pathFallback;
     std::filesystem::path root(localRaw);
     CoTaskMemFree(localRaw);
     root /= L"OpenAI\\Codex\\bin";
     std::error_code error;
-    if (!std::filesystem::exists(root, error)) return {};
+    if (!std::filesystem::exists(root, error)) return pathFallback;
 
     std::filesystem::path newest;
     std::filesystem::file_time_type newestTime{};
@@ -245,7 +260,7 @@ std::wstring CodexClient::FindCodexExecutable() const {
         auto time = it->last_write_time(error);
         if (!error && (newest.empty() || time > newestTime)) { newest = it->path(); newestTime = time; }
     }
-    return newest.wstring();
+    return newest.empty() ? pathFallback : newest.wstring();
 }
 
 void CodexClient::CloseProcess() {
