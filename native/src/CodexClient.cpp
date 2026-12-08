@@ -1,4 +1,5 @@
 #include "CodexClient.h"
+#include "Diagnostics.h"
 
 #include <ShlObj.h>
 #include <array>
@@ -37,8 +38,8 @@ bool IsDirectory(const std::filesystem::directory_entry& entry) {
 }
 }
 
-CodexClient::CodexClient(SnapshotCallback snapshotCallback, StateCallback stateCallback)
-    : snapshotCallback_(std::move(snapshotCallback)), stateCallback_(std::move(stateCallback)) {}
+CodexClient::CodexClient(SnapshotCallback snapshotCallback, StateCallback stateCallback, ExecutableFinder findExecutable)
+    : snapshotCallback_(std::move(snapshotCallback)), stateCallback_(std::move(stateCallback)), findExecutable_(findExecutable) {}
 
 CodexClient::~CodexClient() { Stop(); }
 
@@ -64,10 +65,16 @@ void CodexClient::Run() {
     constexpr std::array<int, 6> retrySeconds{2, 5, 15, 30, 60, 300};
     size_t retry = 0;
     while (!stopping_) {
+        // A new connection always requests a reading as soon as it initializes.
+        refreshRequested_ = false;
         bool connected = false;
         try {
             connected = RunConnection();
+        } catch (const winrt::hresult_error& error) {
+            LogDiagnostic(L"usage", L"connection exception", static_cast<DWORD>(error.code().value));
+            stateCallback_(false, L"Could not refresh Codex usage. Showing the last available reading.");
         } catch (...) {
+            LogDiagnostic(L"usage", L"unexpected connection exception");
             stateCallback_(false, L"Could not refresh Codex usage. Showing the last available reading.");
         }
         if (stopping_) break;
@@ -79,8 +86,9 @@ void CodexClient::Run() {
 }
 
 bool CodexClient::RunConnection() {
-    const auto executable = FindCodexExecutable();
+    const auto executable = findExecutable_();
     if (executable.empty()) {
+        LogDiagnostic(L"usage", L"codex executable not found");
         stateCallback_(false, L"Codex is installed, but codex.exe could not be found.");
         return false;
     }
@@ -92,6 +100,7 @@ bool CodexClient::RunConnection() {
     HANDLE childOutputWrite = nullptr;
     if (!CreatePipe(&childInputRead, &parentInputWrite, &security, 0) ||
         !CreatePipe(&parentOutputRead, &childOutputWrite, &security, 0)) {
+        LogDiagnostic(L"usage", L"pipe creation failed", GetLastError());
         if (childInputRead) CloseHandle(childInputRead);
         if (parentInputWrite) CloseHandle(parentInputWrite);
         if (parentOutputRead) CloseHandle(parentOutputRead);
@@ -117,17 +126,31 @@ bool CodexClient::RunConnection() {
     DWORD userLength = GetEnvironmentVariableW(L"USERPROFILE", userProfile, ARRAYSIZE(userProfile));
     BOOL started = CreateProcessW(
         executable.c_str(), mutableCommand.data(), nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
         nullptr, userLength > 0 ? userProfile : nullptr, &startup, &process);
 
     CloseHandle(childInputRead);
     CloseHandle(childOutputWrite);
     if (nullError != INVALID_HANDLE_VALUE) CloseHandle(nullError);
     if (!started) {
+        LogDiagnostic(L"usage", L"app-server launch failed", GetLastError());
         CloseHandle(parentInputWrite);
         CloseHandle(parentOutputRead);
         return false;
     }
+
+    // Kernel-owned cleanup still works if the watchdog must terminate the UI.
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
+        !AssignProcessToJobObject(job, process.hProcess)) {
+        LogDiagnostic(L"usage", L"could not attach child cleanup job", GetLastError());
+        if (job) CloseHandle(job);
+        job = nullptr;
+    }
+    ResumeThread(process.hThread);
+    LogDiagnostic(L"usage", L"app-server started pid=" + std::to_wstring(process.dwProcessId));
 
     {
         std::scoped_lock lock(processMutex_);
@@ -137,6 +160,7 @@ bool CodexClient::RunConnection() {
 
     bool everConnected = false;
     bool initialized = false;
+    bool reconnect = false;
     unsigned long long nextRequest = 2;
     ULONGLONG startedAt = GetTickCount64();
     ULONGLONG nextPoll = startedAt + 60'000;
@@ -153,21 +177,23 @@ bool CodexClient::RunConnection() {
         return WriteUtf8Line(parentInputWrite, request);
     };
 
-    while (!stopping_) {
+    while (!stopping_ && !reconnect) {
         if (WaitForSingleObject(process.hProcess, 25) == WAIT_OBJECT_0) break;
         auto nowTicks = GetTickCount64();
         if (pendingRateRequest && nowTicks - rateRequestStarted > 20'000) {
+            LogDiagnostic(L"usage", L"rate limit request timed out; reconnecting");
             stateCallback_(false, L"Codex usage timed out. Reconnecting…");
             break;
         }
         if (initialized && !pendingRateRequest && (refreshRequested_.exchange(false) || nowTicks >= nextPoll)) {
             // Desktop updates install new versioned executables while the old
             // child may still be alive. Reconnect using the current installation.
-            if (FindCodexExecutable() != executable) break;
+            if (findExecutable_() != executable) break;
             if (!sendRateLimits()) break;
             nextPoll = nowTicks + 60'000;
         }
         if (!initialized && nowTicks - startedAt > 15'000) {
+            LogDiagnostic(L"usage", L"app-server initialization timed out");
             stateCallback_(false, L"Codex is taking longer than expected to answer.");
             break;
         }
@@ -193,13 +219,27 @@ bool CodexClient::RunConnection() {
                 if (root.HasKey(L"id")) {
                     auto id = static_cast<unsigned long long>(root.GetNamedNumber(L"id", 0));
                     if (root.HasKey(L"error")) {
-                        if (id == pendingRateRequest) pendingRateRequest = 0;
+                        const auto error = root.GetNamedObject(L"error");
+                        const auto code = static_cast<LONG>(error.GetNamedNumber(L"code", 0));
+                        LogDiagnostic(L"usage", L"app-server RPC error request=" + std::to_wstring(id),
+                            static_cast<DWORD>(code));
+                        if (pendingRateRequest && id == pendingRateRequest) {
+                            // A live helper can return internal errors indefinitely. Reopen it
+                            // through the same backoff used for a lost connection.
+                            constexpr LONG rpcInternalError = -32603;
+                            if (code == rpcInternalError) {
+                                reconnect = true;
+                                break;
+                            }
+                            pendingRateRequest = 0;
+                        }
                         stateCallback_(false, L"Codex could not read usage. Check sign-in, then refresh.");
                         continue;
                     }
                     if (id == 1 && root.HasKey(L"result")) {
                         WriteUtf8Line(parentInputWrite, R"({"method":"initialized","params":{}})");
                         initialized = true;
+                        LogDiagnostic(L"usage", L"app-server initialized");
                         stateCallback_(false, L"Reading account limits…");
                         sendRateLimits();
                         continue;
@@ -212,12 +252,13 @@ bool CodexClient::RunConnection() {
                             snapshotCallback_(snapshot);
                             stateCallback_(true, {});
                         } else {
+                            LogDiagnostic(L"usage", L"unsupported rate limit response");
                             stateCallback_(false, L"Codex returned unsupported limits. See Dashboard.");
                         }
                     }
                     continue;
                 }
-                if (root.GetNamedString(L"method", L"") == L"account/rateLimits/updated") refreshRequested_ = true;
+                if (root.GetNamedString(L"method", L"") == L"account/rateLimits/updated") nextPoll = 0;
             } catch (...) {
                 // Ignore non-protocol output.
             }
@@ -233,11 +274,13 @@ bool CodexClient::RunConnection() {
     CloseHandle(process.hProcess);
     CloseHandle(parentInputWrite);
     CloseHandle(parentOutputRead);
+    if (job) CloseHandle(job);
+    LogDiagnostic(L"usage", L"app-server connection closed");
     if (!stopping_) stateCallback_(false, L"Codex connection closed. Showing the last available reading.");
     return everConnected;
 }
 
-std::wstring CodexClient::FindCodexExecutable() const {
+std::wstring CodexClient::FindCodexExecutable() {
     wchar_t found[32768]{};
     DWORD length = SearchPathW(nullptr, L"codex.exe", nullptr, ARRAYSIZE(found), found, nullptr);
     const std::wstring pathFallback = length > 0 && length < ARRAYSIZE(found) ? found : L"";

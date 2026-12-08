@@ -1,6 +1,10 @@
 #pragma once
 
 #include "CodexClient.h"
+#include "RunningChats.h"
+#include "Confetti.h"
+#include "EffectSettingsWindow.h"
+#include "Watchdog.h"
 #include <d2d1.h>
 #include <dwrite.h>
 #include <wrl/client.h>
@@ -10,11 +14,14 @@ class App {
 public:
     explicit App(HINSTANCE instance);
     ~App();
-    int Run(bool showDetailsOnLoad);
+    int Run(bool showDetailsOnLoad, bool previewConfetti = false, bool showEffects = false);
 
 private:
     struct ConnectionUpdate { bool connected; std::wstring message; };
-    enum class PopupControl { None, Refresh, Dashboard, Close };
+    struct ActivityUpdate { RunningChatCount running; std::vector<std::pair<ProjectEffect, unsigned>> effects; };
+    enum class PopupControl { None, Refresh, Dashboard, Effects, Close };
+    void ShowEffectSettings();
+    void Celebrate(const std::vector<std::pair<ProjectEffect, unsigned>>& effects);
 
     static LRESULT CALLBACK CounterProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK PopupProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -40,7 +47,8 @@ private:
     void EnsureCounterSurface(int width, int height);
     void ReleaseCounterSurface();
     void UpdateAccessibleTitle();
-    int CounterWidthDip() const noexcept { return snapshot_.fiveHour.present && snapshot_.weekly.present ? 224 : 148; }
+    int UsageWidthDip() const noexcept { return snapshot_.fiveHour.present && snapshot_.weekly.present ? 224 : 148; }
+    int CounterWidthDip() const noexcept { return UsageWidthDip() + (runningChats_.value_or(0) > 0 ? 38 : 0); }
 
     void ShowPopup();
     void ClosePopup();
@@ -86,6 +94,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> counterRegular_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> counterSemibold_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> counterSmall_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> badgeFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> popupTitle_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> popupBody_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> popupBodySemibold_;
@@ -111,6 +120,11 @@ private:
     bool detailsPreview_ = false;
 
     std::unique_ptr<CodexClient> client_;
+    std::unique_ptr<RunningChatsClient> runningChatsClient_;
+    RunningChatCount runningChats_;
+    ConfettiOverlay confetti_;
+    EffectSettingsWindow effectSettings_;
     bool shuttingDown_ = false;
+    UiWatchdog watchdog_;
     static App* active_;
 };

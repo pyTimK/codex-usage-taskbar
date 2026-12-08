@@ -1,4 +1,6 @@
 #include "App.h"
+#include "Diagnostics.h"
+#include "TaskbarPlacement.h"
 
 #include <d2d1helper.h>
 #include <dwmapi.h>
@@ -18,6 +20,7 @@ constexpr wchar_t PopupClass[] = L"CodexUsageTaskbar.Native.Popup";
 constexpr UINT MessageSnapshot = WM_APP + 1;
 constexpr UINT MessageConnection = WM_APP + 2;
 constexpr UINT MessageForeground = WM_APP + 3;
+constexpr UINT MessageRunningChats = WM_APP + 4;
 constexpr UINT TimerPosition = 1;
 constexpr UINT TimerClock = 2;
 constexpr UINT TimerPopupAnimation = 50;
@@ -25,6 +28,8 @@ constexpr UINT TimerRepair1 = 101;
 constexpr UINT TimerRepair2 = 102;
 constexpr UINT TimerRepair3 = 103;
 constexpr UINT TimerStartupPopup = 999;
+constexpr UINT TimerStartupConfetti = 998;
+constexpr UINT TimerStartupEffects = 997;
 
 D2D1_COLOR_F Color(BYTE red, BYTE green, BYTE blue, BYTE alpha = 255) {
     return D2D1::ColorF(red / 255.0f, green / 255.0f, blue / 255.0f, alpha / 255.0f);
@@ -71,6 +76,7 @@ App* App::active_ = nullptr;
 App::App(HINSTANCE instance) : instance_(instance) { active_ = this; }
 
 App::~App() {
+    watchdog_.Stop();
     ShutdownClient();
     if (foregroundHook_) UnhookWinEvent(foregroundHook_);
     ReleasePopupTarget();
@@ -78,7 +84,7 @@ App::~App() {
     active_ = nullptr;
 }
 
-int App::Run(bool showDetailsOnLoad) {
+int App::Run(bool showDetailsOnLoad, bool previewConfetti, bool showEffects) {
     detailsPreview_ = showDetailsOnLoad;
     LogEvent(L"process starting");
     if (!InitializeGraphics()) {
@@ -95,6 +101,7 @@ int App::Run(bool showDetailsOnLoad) {
         LogEvent(L"startup failed: counter window creation");
         return 3;
     }
+    watchdog_.Start(counter_);
 
     taskbarCreatedMessage_ = RegisterWindowMessageW(L"TaskbarCreated");
     foregroundHook_ = SetWinEventHook(
@@ -103,6 +110,8 @@ int App::Run(bool showDetailsOnLoad) {
     SetTimer(counter_, TimerPosition, 500, nullptr);
     SetTimer(counter_, TimerClock, 30'000, nullptr);
     if (showDetailsOnLoad) SetTimer(counter_, TimerStartupPopup, 1'800, nullptr);
+    if (previewConfetti) SetTimer(counter_, TimerStartupConfetti, 800, nullptr);
+    if (showEffects) SetTimer(counter_, TimerStartupEffects, 500, nullptr);
     PositionCounter(true);
     SetTimer(counter_, TimerRepair1, 80, nullptr);
     SetTimer(counter_, TimerRepair2, 300, nullptr);
@@ -111,9 +120,11 @@ int App::Run(bool showDetailsOnLoad) {
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (effectSettings_.Translate(message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    watchdog_.Stop();
     ShutdownClient();
     LogEvent(L"process stopped");
     return static_cast<int>(message.wParam);
@@ -131,6 +142,7 @@ bool App::InitializeGraphics() {
     if (FAILED(create(12.0f, DWRITE_FONT_WEIGHT_REGULAR, counterRegular_)) ||
         FAILED(create(12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, counterSemibold_)) ||
         FAILED(create(11.5f, DWRITE_FONT_WEIGHT_REGULAR, counterSmall_)) ||
+        FAILED(create(12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, badgeFormat_)) ||
         FAILED(create(17.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, popupTitle_)) ||
         FAILED(create(12.0f, DWRITE_FONT_WEIGHT_REGULAR, popupBody_)) ||
         FAILED(create(12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, popupBodySemibold_)) ||
@@ -140,6 +152,7 @@ bool App::InitializeGraphics() {
     SetFormatDefaults(counterRegular_.Get());
     SetFormatDefaults(counterSemibold_.Get());
     SetFormatDefaults(counterSmall_.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
+    SetFormatDefaults(badgeFormat_.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
     SetFormatDefaults(popupTitle_.Get());
     SetFormatDefaults(popupBody_.Get());
     SetFormatDefaults(popupBodySemibold_.Get());
@@ -169,7 +182,7 @@ bool App::RegisterClasses() {
 
 bool App::CreateCounter() {
     counter_ = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+        TaskbarCounterExtendedStyle,
         CounterClass, L"Codex usage", WS_POPUP,
         -32'000, -32'000, 190, 48, nullptr, nullptr, instance_, this);
     return counter_ != nullptr;
@@ -178,17 +191,30 @@ bool App::CreateCounter() {
 void App::StartClient() {
     client_ = std::make_unique<CodexClient>(
         [this](UsageSnapshot snapshot) {
-            auto* payload = new UsageSnapshot(std::move(snapshot));
+            auto* payload = new UsageSnapshot(snapshot);
             if (!PostMessageW(counter_, MessageSnapshot, 0, reinterpret_cast<LPARAM>(payload))) delete payload;
+            // Slow or unavailable storage must never stop the window pumping messages.
+            SaveUsageCache(snapshot);
         },
         [this](bool connected, std::wstring message) {
             auto* payload = new ConnectionUpdate{connected, std::move(message)};
             if (!PostMessageW(counter_, MessageConnection, 0, reinterpret_cast<LPARAM>(payload))) delete payload;
         });
     client_->Start();
+    runningChatsClient_ = std::make_unique<RunningChatsClient>([this](RunningChatCount count, std::vector<std::wstring> completed) {
+        DiagnosticScope timing(L"activity", L"completion lookup");
+        auto effects = ResolveCompletionEffects(CodexHome(), EffectConfigPath(), completed);
+        auto* payload = new ActivityUpdate{count, std::move(effects)};
+        if (!PostMessageW(counter_, MessageRunningChats, 0, reinterpret_cast<LPARAM>(payload))) delete payload;
+    });
+    runningChatsClient_->Start();
 }
 
 void App::ShutdownClient() {
+    if (runningChatsClient_) {
+        runningChatsClient_->Stop();
+        runningChatsClient_.reset();
+    }
     if (client_) {
         client_->Stop();
         client_.reset();
@@ -196,6 +222,8 @@ void App::ShutdownClient() {
 }
 
 LRESULT CALLBACK App::CounterProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    UiScope scope(UiStage::Dispatch);
+    SetUiMessage(message);
     App* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE) {
         auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
@@ -206,6 +234,8 @@ LRESULT CALLBACK App::CounterProc(HWND window, UINT message, WPARAM wParam, LPAR
 }
 
 LRESULT CALLBACK App::PopupProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    UiScope scope(UiStage::Dispatch);
+    SetUiMessage(message);
     App* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE) {
         auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
@@ -220,6 +250,14 @@ void CALLBACK App::ForegroundProc(HWINEVENTHOOK, DWORD, HWND window, LONG, LONG,
 }
 
 LRESULT App::CounterMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == UiHealthPing) { watchdog_.Acknowledge(); return 0; }
+    static const UINT settingsMessage = RegisterWindowMessageW(L"CodexUsageTaskbar.EffectSettings");
+    if (message == settingsMessage) { ShowEffectSettings(); return 0; }
+    static const UINT previewMessage = RegisterWindowMessageW(L"CodexUsageTaskbar.PreviewConfetti");
+    if (message == previewMessage) {
+        LogEvent(confetti_.Fire(taskbar_) ? L"confetti preview started" : L"confetti preview failed");
+        return 0;
+    }
     if (taskbarCreatedMessage_ && message == taskbarCreatedMessage_) {
         taskbar_ = nullptr;
         hasPlacement_ = false;
@@ -232,6 +270,11 @@ LRESULT App::CounterMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         else if (wParam == TimerClock) { RenderCounter(); if (popup_) RenderPopup(); }
         else if (wParam >= TimerRepair1 && wParam <= TimerRepair3) { KillTimer(counter_, static_cast<UINT_PTR>(wParam)); PositionCounter(true); }
         else if (wParam == TimerStartupPopup) { KillTimer(counter_, TimerStartupPopup); ShowPopup(); }
+        else if (wParam == TimerStartupConfetti) {
+            KillTimer(counter_, TimerStartupConfetti);
+            LogEvent(confetti_.Fire(taskbar_) ? L"confetti preview started" : L"confetti preview failed");
+        }
+        else if (wParam == TimerStartupEffects) { KillTimer(counter_, TimerStartupEffects); ShowEffectSettings(); }
         return 0;
     case WM_DISPLAYCHANGE:
     case WM_THEMECHANGED:
@@ -255,6 +298,8 @@ LRESULT App::CounterMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         counterHover_ = false; RenderCounter(); return 0;
     case WM_LBUTTONUP:
         ShowPopup(); return 0;
+    case WM_RBUTTONUP:
+        ShowEffectSettings(); return 0;
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
     case WM_ERASEBKGND:
@@ -271,10 +316,22 @@ LRESULT App::CounterMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     case MessageForeground:
         HandleForeground(reinterpret_cast<HWND>(lParam)); return 0;
+    case MessageRunningChats: {
+        std::unique_ptr<ActivityUpdate> payload(reinterpret_cast<ActivityUpdate*>(lParam));
+        runningChats_ = payload->running;
+        if (!payload->effects.empty()) Celebrate(payload->effects);
+        PositionCounter();
+        RenderCounter();
+        return 0;
+    }
     case WM_CLOSE:
         if (!shuttingDown_) {
             shuttingDown_ = true;
+            watchdog_.Stop(); // A deliberate close must never trigger recovery.
+            UiScope scope(UiStage::Shutdown);
             ClosePopup();
+            confetti_.Stop();
+            effectSettings_.Close();
             ShutdownClient();
             DestroyWindow(window);
         }
@@ -286,6 +343,7 @@ LRESULT App::CounterMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 }
 
 void App::PositionCounter(bool forceZOrder) {
+    UiScope scope(UiStage::Position);
     if (!counter_) return;
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
     RECT rectangle{};
@@ -303,14 +361,18 @@ void App::PositionCounter(bool forceZOrder) {
 
     if (taskbar_ != taskbar) {
         taskbar_ = taskbar;
-        SetWindowLongPtrW(counter_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(taskbar));
+        // Keep an independent top-level tool window. An Explorer-owned window
+        // implicitly shares Explorer's input queue and can hang during shell work.
         hasPlacement_ = false;
     }
     dpi_ = GetDpiForWindow(taskbar);
     if (!dpi_) dpi_ = 96;
     int desiredWidth = std::min(MulDiv(CounterWidthDip(), static_cast<int>(dpi_), 96), static_cast<int>((rectangle.right - rectangle.left) / 3));
     bool changed = !hasPlacement_ || !RectEqual(lastTaskbarRect_, rectangle) || lastCounterWidth_ != desiredWidth;
-    if (!changed && !forceZOrder && counterVisible_) return;
+    const bool needsZOrderRepair = NeedsTaskbarZOrderRepair(counter_, taskbar);
+    if (!changed && !forceZOrder && counterVisible_ && !needsZOrderRepair) return;
+    if (hasPlacement_ && counterVisible_ && needsZOrderRepair)
+        LogEvent(L"repairing counter stacking order above taskbar");
 
     UINT flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
     if (!changed) flags |= SWP_NOMOVE | SWP_NOSIZE;
@@ -326,6 +388,23 @@ void App::PositionCounter(bool forceZOrder) {
         LogEvent(L"SetWindowPos failed error=" + std::to_wstring(GetLastError()));
     }
     if (popup_) PositionPopup();
+}
+
+void App::ShowEffectSettings() {
+    UiScope scope(UiStage::Effects);
+    ClosePopup();
+    effectSettings_.Show(counter_, CodexHome(), [this](const ProjectEffect& effect) {
+        const bool fired = confetti_.Fire(taskbar_, 1, effect);
+        LogEvent(fired ? L"project effect preview started" : L"project effect preview failed");
+        return fired;
+    });
+}
+
+void App::Celebrate(const std::vector<std::pair<ProjectEffect, unsigned>>& effects) {
+    for (const auto& [effect, count] : effects) {
+        const bool fired = confetti_.Fire(taskbar_, count, effect);
+        LogEvent(L"completed chats=" + std::to_wstring(count) + (fired ? L" confetti started or queued" : L" confetti failed"));
+    }
 }
 
 void App::HandleForeground(HWND foreground) {
@@ -408,26 +487,7 @@ void App::HideCounter(std::wstring reason) {
 }
 
 void App::LogEvent(const std::wstring& message) const {
-    PWSTR local = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &local))) return;
-    std::wstring directory(local);
-    CoTaskMemFree(local);
-    directory += L"\\CodexUsageTaskbar";
-    CreateDirectoryW(directory.c_str(), nullptr);
-    auto path = directory + L"\\native-events.log";
-    SYSTEMTIME time{};
-    GetLocalTime(&time);
-    wchar_t prefix[64]{};
-    swprintf_s(prefix, L"%04u-%02u-%02uT%02u:%02u:%02u ", time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond);
-    auto line = std::wstring(prefix) + message + L"\r\n";
-    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-    int bytes = WideCharToMultiByte(CP_UTF8, 0, line.c_str(), static_cast<int>(line.size()), nullptr, 0, nullptr, nullptr);
-    std::string utf8(static_cast<size_t>(std::max(0, bytes)), '\0');
-    if (bytes > 0) WideCharToMultiByte(CP_UTF8, 0, line.c_str(), static_cast<int>(line.size()), utf8.data(), bytes, nullptr, nullptr);
-    DWORD written = 0;
-    if (!utf8.empty()) WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
-    CloseHandle(file);
+    LogDiagnostic(L"ui", message);
 }
 
 void App::EnsureCounterSurface(int width, int height) {
@@ -463,6 +523,7 @@ void App::ReleaseCounterSurface() {
 }
 
 void App::RenderCounter() {
+    UiScope scope(UiStage::CounterRender);
     if (!counterTarget_ || !counterDc_ || counterSurfaceWidth_ <= 0 || counterSurfaceHeight_ <= 0) return;
     RECT pixels{0, 0, counterSurfaceWidth_, counterSurfaceHeight_};
     counterTarget_->BindDC(counterDc_, &pixels);
@@ -531,13 +592,27 @@ void App::RenderCounter() {
         draw(L"↻", counterRegular_.Get(), D2D1::RectF(195, 14, 207, 34), secondary.Get());
         draw(snapshot_.resetCreditsKnown ? std::to_wstring(snapshot_.resetCredits) : L"—", counterSemibold_.Get(), D2D1::RectF(207, 14, 223, 34), primary.Get());
     }
+    if (runningChats_.value_or(0) > 0) {
+        ComPtr<ID2D1SolidColorBrush> teal, white, edge;
+        counterTarget_->CreateSolidColorBrush(Color(0, 115, 108), teal.GetAddressOf());
+        counterTarget_->CreateSolidColorBrush(Color(255, 255, 255), white.GetAddressOf());
+        counterTarget_->CreateSolidColorBrush(Color(110, 231, 217, 95), edge.GetAddressOf());
+        const float center = UsageWidthDip() + 16.0f;
+        auto circle = D2D1::Ellipse(D2D1::Point2F(center, 24), 13, 13);
+        counterTarget_->FillEllipse(circle, teal.Get());
+        counterTarget_->DrawEllipse(circle, edge.Get(), 1.0f);
+        auto text = *runningChats_ > 99 ? L"99+" : std::to_wstring(*runningChats_);
+        draw(text, badgeFormat_.Get(), D2D1::RectF(center - 13, 11, center + 13, 37), white.Get());
+    }
     HRESULT drawResult = counterTarget_->EndDraw();
+    if (FAILED(drawResult)) LogDiagnostic(L"graphics", L"counter EndDraw failed", drawResult);
     if (drawResult == D2DERR_RECREATE_TARGET) { ReleaseCounterSurface(); hasPlacement_ = false; return; }
 
     POINT source{0, 0};
     SIZE size{counterSurfaceWidth_, counterSurfaceHeight_};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    UpdateLayeredWindow(counter_, nullptr, nullptr, &size, counterDc_, &source, 0, &blend, ULW_ALPHA);
+    if (!UpdateLayeredWindow(counter_, nullptr, nullptr, &size, counterDc_, &source, 0, &blend, ULW_ALPHA))
+        LogDiagnostic(L"graphics", L"counter presentation failed", GetLastError());
     UpdateAccessibleTitle();
 }
 
@@ -550,6 +625,7 @@ void App::UpdateAccessibleTitle() {
     title += snapshot_.resetCreditsKnown ? L". Usage resets " + std::to_wstring(snapshot_.resetCredits) + L" available" : L". Usage resets unavailable";
     if (snapshot_.resetCreditsKnown && snapshot_.resetCredits > 0) title += L". Earliest reset-credit expiry: " + FormatCreditExpiry(snapshot_.earliestCreditExpiry);
     if (!connected_ || snapshot_.stale) title += L". Offline, saved reading";
+    if (runningChats_.value_or(0) > 0) title += L". " + std::to_wstring(*runningChats_) + L" Codex chats running";
     SetWindowTextW(counter_, title.c_str());
 }
 
@@ -622,6 +698,7 @@ void App::EnsurePopupTarget() {
 void App::ReleasePopupTarget() { popupTarget_.Reset(); }
 
 void App::RenderPopup() {
+    UiScope scope(UiStage::PopupRender);
     if (!popup_) return;
     EnsurePopupTarget();
     if (!popupTarget_) return;
@@ -665,6 +742,7 @@ void App::RenderPopup() {
     auto originalAlignment = DWRITE_TEXT_ALIGNMENT_LEADING;
     popupBody_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     drawButton(PopupControl::Close, D2D1::RectF(308, 14, 340, 46), L"×");
+    drawButton(PopupControl::Effects, D2D1::RectF(224, 14, 300, 44), L"Effects");
 
     auto drawLimit = [&](const wchar_t* label, const LimitWindow& limit, float y) {
         draw(label, popupBody_.Get(), D2D1::RectF(20, y, 180, y + 20), secondary.Get());
@@ -726,10 +804,12 @@ void App::RenderPopup() {
     popupBody_->SetTextAlignment(originalAlignment);
 
     HRESULT result = popupTarget_->EndDraw();
+    if (FAILED(result)) LogDiagnostic(L"graphics", L"popup EndDraw failed", result);
     if (result == D2DERR_RECREATE_TARGET) ReleasePopupTarget();
 }
 
 App::PopupControl App::HitPopupControl(float x, float y) const {
+    if (x >= 224 && x <= 300 && y >= 14 && y <= 44) return PopupControl::Effects;
     if (x >= 308 && x <= 340 && y >= 14 && y <= 46) return PopupControl::Close;
     const float footerY = PopupFooterY();
     if (x >= 194 && x <= 268 && y >= footerY && y <= footerY + 32) return PopupControl::Refresh;
@@ -745,15 +825,17 @@ void App::InvokePopupControl(PopupControl control) {
         ShellExecuteW(nullptr, L"open", L"https://chatgpt.com/codex/settings/usage", nullptr, nullptr, SW_SHOWNORMAL); break;
     case PopupControl::Close:
         ClosePopup(); break;
+    case PopupControl::Effects:
+        ShowEffectSettings(); break;
     default: break;
     }
 }
 
 void App::AdvancePopupFocus(bool backwards) {
-    constexpr std::array<PopupControl, 3> order{PopupControl::Refresh, PopupControl::Dashboard, PopupControl::Close};
+    constexpr std::array<PopupControl, 4> order{PopupControl::Refresh, PopupControl::Dashboard, PopupControl::Effects, PopupControl::Close};
     auto current = std::find(order.begin(), order.end(), popupFocus_);
     int index = current == order.end() ? 0 : static_cast<int>(current - order.begin());
-    index = (index + (backwards ? 2 : 1)) % 3;
+    index = (index + (backwards ? 3 : 1)) % 4;
     popupFocus_ = order[static_cast<size_t>(index)];
     RenderPopup();
 }
@@ -842,7 +924,6 @@ void App::ApplySnapshot(UsageSnapshot snapshot) {
     connected_ = true;
     refreshing_ = false;
     connectionMessage_.clear();
-    SaveUsageCache(snapshot_);
     PositionCounter();
     RenderCounter();
     if (popup_) { PositionPopup(); RenderPopup(); }

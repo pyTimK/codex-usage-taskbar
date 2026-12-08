@@ -8,9 +8,11 @@
   <PropertyGroup><OutDir>$(ProjectDir)tests\bin\</OutDir><IntDir>$(ProjectDir)tests\obj\</IntDir><TargetName>NativeSelfTests</TargetName></PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile><WarningLevel>Level4</WarningLevel><SDLCheck>true</SDLCheck><LanguageStandard>stdcpp20</LanguageStandard><RuntimeLibrary>MultiThreaded</RuntimeLibrary><AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions><PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;UNICODE;_UNICODE;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
-    <Link><SubSystem>Console</SubSystem><OptimizeReferences>true</OptimizeReferences><EnableCOMDATFolding>true</EnableCOMDATFolding><AdditionalDependencies>runtimeobject.lib;ole32.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+    <Link><SubSystem>Console</SubSystem><OptimizeReferences>true</OptimizeReferences><EnableCOMDATFolding>true</EnableCOMDATFolding><AdditionalDependencies>uxtheme.lib;dwmapi.lib;comctl32.lib;d2d1.lib;dwrite.lib;runtimeobject.lib;ole32.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
-  <ItemGroup><ClCompile Include="src\Usage.cpp" /><ClCompile Include="src\CodexClient.cpp" /><ClCompile Include="tests\NativeSelfTests.cpp" /></ItemGroup>
-  <ItemGroup><ClInclude Include="src\Usage.h" /></ItemGroup>
+  <ItemGroup><ClCompile Include="src\Usage.cpp" /><ClCompile Include="src\CodexClient.cpp" /><ClCompile Include="src\RunningChats.cpp" /><ClCompile Include="src\Confetti.cpp" /><ClCompile Include="src\Effects.cpp" /><ClCompile Include="src\EffectSettingsWindow.cpp" /><ClCompile Include="tests\ConfettiVisualTests.cpp" /><ClCompile Include="tests\NativeSelfTests.cpp" /><ClCompile Include="tests\EffectsTests.cpp" /><ClCompile Include="tests\EffectSettingsPreview.cpp" /></ItemGroup>
+  <ItemGroup><ClCompile Include="src\Diagnostics.cpp" /><ClCompile Include="src\Watchdog.cpp" /><ClCompile Include="tests\ReliabilityTests.cpp" /></ItemGroup>
+  <ItemGroup><ClInclude Include="src\Usage.h" /><ClInclude Include="src\RunningChats.h" /></ItemGroup>
+  <ItemDefinitionGroup><Link><AdditionalDependencies>d3d11.lib;dxgi.lib;dcomp.lib;winmm.lib;%(AdditionalDependencies)</AdditionalDependencies></Link></ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

@@ -11,8 +11,10 @@ class CodexClient {
 public:
     using SnapshotCallback = std::function<void(UsageSnapshot)>;
     using StateCallback = std::function<void(bool, std::wstring)>;
+    using ExecutableFinder = std::wstring (*)();
 
-    CodexClient(SnapshotCallback snapshotCallback, StateCallback stateCallback);
+    CodexClient(SnapshotCallback snapshotCallback, StateCallback stateCallback,
+        ExecutableFinder findExecutable = FindCodexExecutable);
     ~CodexClient();
 
     CodexClient(const CodexClient&) = delete;
@@ -25,11 +27,12 @@ public:
 private:
     void Run();
     bool RunConnection();
-    std::wstring FindCodexExecutable() const;
+    static std::wstring FindCodexExecutable();
     void CloseProcess();
 
     SnapshotCallback snapshotCallback_;
     StateCallback stateCallback_;
+    ExecutableFinder findExecutable_;
     std::atomic_bool stopping_{false};
     std::atomic_bool refreshRequested_{false};
     std::thread worker_;

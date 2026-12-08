@@ -1,4 +1,5 @@
 #include "Usage.h"
+#include "Diagnostics.h"
 
 #include <ShlObj.h>
 #include <fstream>
@@ -268,11 +269,13 @@ bool LoadUsageCache(UsageSnapshot& snapshot) {
         snapshot.error = L"Waiting for a fresh Codex reading.";
         return snapshot.updatedAt > 0;
     } catch (...) {
+        LogDiagnostic(L"cache", L"saved usage could not be parsed");
         return false;
     }
 }
 
 void SaveUsageCache(const UsageSnapshot& snapshot) {
+    DiagnosticScope timing(L"cache", L"save");
     try {
         auto directory = LocalAppDataDirectory();
         auto path = CachePath();
@@ -290,8 +293,10 @@ void SaveUsageCache(const UsageSnapshot& snapshot) {
         std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
         stream.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
         stream.close();
-        MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (!stream) { LogDiagnostic(L"cache", L"usage cache write failed"); return; }
+        if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            LogDiagnostic(L"cache", L"usage cache replacement failed", GetLastError());
     } catch (...) {
-        // Cache failures never affect live usage.
+        LogDiagnostic(L"cache", L"usage cache save exception");
     }
 }
